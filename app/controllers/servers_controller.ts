@@ -13,6 +13,33 @@ function normalizeSortOrder(raw: string | undefined): 'Asc' | 'Desc' {
   return s === 'desc' ? 'Desc' : 'Asc'
 }
 
+/** Salida hacia games.roblox.com (rotating residential, etc.). `ROBLOX_HTTP_PROXY` gana sobre `HTTP_PROXY`. */
+type OutboundProxy = { host: string; port: number; auth?: { username: string; password: string } }
+
+function parseOutboundProxy(): OutboundProxy | undefined {
+  const raw =
+    process.env.ROBLOX_HTTP_PROXY?.trim() || process.env.HTTP_PROXY?.trim()
+  if (!raw) return undefined
+  try {
+    const u = new URL(raw.includes('://') ? raw : `http://${raw}`)
+    const port = u.port ? parseInt(u.port, 10) : 80
+    return {
+      host: u.hostname,
+      port: port || 80,
+      ...(u.username || u.password
+        ? {
+            auth: {
+              username: decodeURIComponent(u.username),
+              password: decodeURIComponent(u.password),
+            },
+          }
+        : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Cada deploy en Railway puede diferenciarse sin tocar código:
  * - SCRAPER_SHARD_INDEX=0..N-1 + SCRAPER_SHARD_STRIDE=3 → salta N páginas antes de recolectar (otra ventana de cursores).
@@ -68,6 +95,7 @@ export default class ServersController {
     // Continuación de paginación: no re-saltar páginas desde un cursor intermedio
     const effectiveSkipPages = cursor ? 0 : skipPages
     const allServers: any[] = []
+    const robloxProxy = parseOutboundProxy()
 
     // === helper: fetch con anti-ratelimit y propagando error real ===
     const fetchPage = async (pageIdx: number): Promise<AxiosResponse> => {
@@ -100,6 +128,14 @@ export default class ServersController {
             // No lances por status != 2xx; queremos el cuerpo real
             validateStatus: () => true,
             timeout: 8000,
+            ...(robloxProxy && {
+              proxy: {
+                host: robloxProxy.host,
+                port: robloxProxy.port,
+                protocol: 'http',
+                ...(robloxProxy.auth && { auth: robloxProxy.auth }),
+              },
+            }),
           }
         )
 
