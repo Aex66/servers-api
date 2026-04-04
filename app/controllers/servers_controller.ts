@@ -1,5 +1,6 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import axios, { AxiosResponse } from 'axios'
+import { HttpsProxyAgent } from 'https-proxy-agent'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -13,28 +14,19 @@ function normalizeSortOrder(raw: string | undefined): 'Asc' | 'Desc' {
   return s === 'desc' ? 'Desc' : 'Asc'
 }
 
-/** Salida hacia games.roblox.com (rotating residential, etc.). `ROBLOX_HTTP_PROXY` gana sobre `HTTP_PROXY`. */
-type OutboundProxy = { host: string; port: number; auth?: { username: string; password: string } }
-
-function parseOutboundProxy(): OutboundProxy | undefined {
+/**
+ * Axios en Node suele fallar con `proxy: { host, port }` hacia URLs https (CONNECT + auth).
+ * HttpsProxyAgent maneja bien el túnel hacia games.roblox.com.
+ * URL completa: `http://user:pass@host:port` → env `ROBLOX_HTTP_PROXY` (gana sobre `HTTP_PROXY`).
+ */
+function robloxOutboundHttpsAgent(): HttpsProxyAgent<string> | undefined {
   const raw =
     process.env.ROBLOX_HTTP_PROXY?.trim() || process.env.HTTP_PROXY?.trim()
   if (!raw) return undefined
   try {
-    const u = new URL(raw.includes('://') ? raw : `http://${raw}`)
-    const port = u.port ? parseInt(u.port, 10) : 80
-    return {
-      host: u.hostname,
-      port: port || 80,
-      ...(u.username || u.password
-        ? {
-            auth: {
-              username: decodeURIComponent(u.username),
-              password: decodeURIComponent(u.password),
-            },
-          }
-        : {}),
-    }
+    const proxyUrl = raw.includes('://') ? raw : `http://${raw}`
+    new URL(proxyUrl)
+    return new HttpsProxyAgent(proxyUrl)
   } catch {
     return undefined
   }
@@ -95,7 +87,10 @@ export default class ServersController {
     // Continuación de paginación: no re-saltar páginas desde un cursor intermedio
     const effectiveSkipPages = cursor ? 0 : skipPages
     const allServers: any[] = []
-    const robloxProxy = parseOutboundProxy()
+    const outboundAgent = robloxOutboundHttpsAgent()
+    const requestTimeoutMs = outboundAgent
+      ? clampInt(Number(process.env.ROBLOX_PROXY_TIMEOUT_MS ?? 22_000), 10_000, 120_000)
+      : 8000
 
     // === helper: fetch con anti-ratelimit y propagando error real ===
     const fetchPage = async (pageIdx: number): Promise<AxiosResponse> => {
@@ -127,15 +122,10 @@ export default class ServersController {
             headers,
             // No lances por status != 2xx; queremos el cuerpo real
             validateStatus: () => true,
-            timeout: 8000,
-            ...(robloxProxy && {
-              proxy: {
-                host: robloxProxy.host,
-                port: robloxProxy.port,
-                protocol: 'http',
-                ...(robloxProxy.auth && { auth: robloxProxy.auth }),
-              },
-            }),
+            timeout: requestTimeoutMs,
+            ...(outboundAgent
+              ? { httpsAgent: outboundAgent, proxy: false }
+              : {}),
           }
         )
 
