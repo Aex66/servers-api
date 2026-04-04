@@ -3,15 +3,69 @@ import axios, { AxiosResponse } from 'axios'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+function clampInt(n: number, min: number, max: number) {
+  if (!Number.isFinite(n)) return min
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+function normalizeSortOrder(raw: string | undefined): 'Asc' | 'Desc' {
+  const s = String(raw ?? 'Asc').toLowerCase()
+  return s === 'desc' ? 'Desc' : 'Asc'
+}
+
+/**
+ * Cada deploy en Railway puede diferenciarse sin tocar código:
+ * - SCRAPER_SHARD_INDEX=0..N-1 + SCRAPER_SHARD_STRIDE=3 → salta N páginas antes de recolectar (otra ventana de cursores).
+ * - SCRAPER_SORT_ORDER=Asc|Desc (o impar/par del shard si SCRAPER_SHARD_ALT_ORDER=1).
+ * - SCRAPER_SKIP_PAGES y SCRAPER_SORT_ORDER sobreescriben lo anterior si están definidos.
+ */
+function shardConfigFromEnv(): {
+  skipPages: number
+  sortOrder: 'Asc' | 'Desc'
+} {
+  const explicitSkip = process.env.SCRAPER_SKIP_PAGES
+  const explicitOrder = process.env.SCRAPER_SORT_ORDER
+
+  const stride = clampInt(Number(process.env.SCRAPER_SHARD_STRIDE ?? 3), 0, 50)
+  const shardIdx = clampInt(Number(process.env.SCRAPER_SHARD_INDEX ?? 0), 0, 999)
+  const autoSkip = shardIdx * stride
+
+  let skipPages = autoSkip
+  if (explicitSkip !== undefined && explicitSkip !== '') {
+    skipPages = clampInt(Number(explicitSkip), 0, 200)
+  }
+
+  let sortOrder: 'Asc' | 'Desc' = normalizeSortOrder(explicitOrder)
+  if (!explicitOrder && process.env.SCRAPER_SHARD_ALT_ORDER === '1') {
+    sortOrder = shardIdx % 2 === 0 ? 'Asc' : 'Desc'
+  }
+
+  return { skipPages, sortOrder }
+}
+
 export default class ServersController {
   public async servers({ request, response }: HttpContext) {
-    const order = request.input('order', 'Asc') // 'Asc' | 'Desc' (funciona en Roblox)
-    const placeId = 109983668079237
-    const limit = Number(request.input('limit', 50)) // 10|25|50|100
-    const pagesToFetch = Number(request.input('pages', 3)) // hasta 3
+    const envDefaults = shardConfigFromEnv()
+
+    const orderParam = request.input('order') ?? request.input('sortOrder')
+    const order = orderParam != null && orderParam !== '' ? normalizeSortOrder(String(orderParam)) : envDefaults.sortOrder
+
+    const placeId = Number(request.input('placeId', 109983668079237)) || 109983668079237
+    const limit = clampInt(Number(request.input('limit', 50)), 10, 100) // Roblox: 10|25|50|100
+    const pagesToFetch = clampInt(Number(request.input('pages', 3)), 1, 20)
     const excludeFullGames = !!request.input('excludeFullGames', true)
 
-    let cursor: string | null = null
+    const skipPagesParam = request.input('skipPages')
+    const skipPages =
+      skipPagesParam != null && skipPagesParam !== ''
+        ? clampInt(Number(skipPagesParam), 0, 200)
+        : envDefaults.skipPages
+
+    const cursorIn = request.input('cursor')
+    let cursor: string | null =
+      typeof cursorIn === 'string' && cursorIn.length > 0 ? cursorIn : null
+    // Continuación de paginación: no re-saltar páginas desde un cursor intermedio
+    const effectiveSkipPages = cursor ? 0 : skipPages
     const allServers: any[] = []
 
     // === helper: fetch con anti-ratelimit y propagando error real ===
@@ -72,42 +126,89 @@ export default class ServersController {
     }
 
     try {
-      for (let i = 0; i < pagesToFetch; i++) {
+      const runPage = async (
+        i: number,
+        collect: boolean
+      ): Promise<{ ok: true } | { ok: false; status: number; payload: any }> => {
         const resp = await fetchPage(i)
 
-        // Si no es 2xx, propaga el error REAL
         if (resp.status < 200 || resp.status >= 300) {
-          return response.status(resp.status).json({
+          return {
             ok: false,
-            page: i + 1,
-            upstream: {
-              url: resp.config?.url,
-              status: resp.status,
-              statusText: resp.statusText,
-              // algunos headers útiles para diagnosticar rate limits
-              headers: {
-                'retry-after': resp.headers?.['retry-after'] ?? null,
-                'x-rblx-challenge-id': resp.headers?.['x-rblx-challenge-id'] ?? null,
-                'x-rate-limit-remaining': resp.headers?.['x-rate-limit-remaining'] ?? null,
+            status: resp.status,
+            payload: {
+              ok: false,
+              page: i + 1,
+              upstream: {
+                url: resp.config?.url,
+                status: resp.status,
+                statusText: resp.statusText,
+                headers: {
+                  'retry-after': resp.headers?.['retry-after'] ?? null,
+                  'x-rblx-challenge-id': resp.headers?.['x-rblx-challenge-id'] ?? null,
+                  'x-rate-limit-remaining': resp.headers?.['x-rate-limit-remaining'] ?? null,
+                },
+                body: resp.data,
               },
-              body: resp.data, // cuerpo crudo de Roblox (aquí está el “error real”)
             },
-          })
+          }
         }
 
         const data = resp.data
         const arr = Array.isArray(data?.data) ? data.data : []
-        allServers.push(...arr)
-
+        if (collect) {
+          allServers.push(...arr)
+        }
         cursor = data?.nextPageCursor ?? null
-        if (!cursor) break
+        return { ok: true }
+      }
 
-        // pequeña pausa entre páginas para suavizar rate limit
+      // Desplazar la ventana de cursores: menos solape entre deploys (misma API, distinta ventana).
+      let paginationExhaustedInSkip = false
+      for (let s = 0; s < effectiveSkipPages; s++) {
+        const r = await runPage(-(s + 1), false)
+        if (!r.ok) {
+          return response.status(r.status).json(r.payload)
+        }
+        if (!cursor) {
+          paginationExhaustedInSkip = true
+          break
+        }
+        await sleep(250 + Math.random() * 250)
+      }
+
+      if (paginationExhaustedInSkip) {
+        return response.json({
+          ok: true,
+          meta: {
+            sortOrder: order,
+            skipPages: effectiveSkipPages,
+            placeId,
+            note: 'pagination_exhausted_during_skip',
+          },
+          nextPageCursor: null,
+          servers: [],
+        })
+      }
+
+      for (let i = 0; i < pagesToFetch; i++) {
+        const r = await runPage(i, true)
+        if (!r.ok) {
+          return response.status(r.status).json(r.payload)
+        }
+        if (!cursor) break
         await sleep(250 + Math.random() * 250)
       }
 
       return response.json({
         ok: true,
+        meta: {
+          sortOrder: order,
+          skipPages: effectiveSkipPages,
+          pagesFetched: pagesToFetch,
+          placeId,
+        },
+        nextPageCursor: cursor,
         servers: allServers.map((s) => ({
           id: s.id,
           playing: s.playing,
