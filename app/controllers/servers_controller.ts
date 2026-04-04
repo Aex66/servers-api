@@ -56,9 +56,10 @@ export default class ServersController {
     const excludeFullGames = !!request.input('excludeFullGames', true)
 
     const skipPagesParam = request.input('skipPages')
+    const maxSkipFromQuery = clampInt(Number(process.env.ROBLOX_MAX_SKIP_PAGES ?? 8), 0, 30)
     const skipPages =
       skipPagesParam != null && skipPagesParam !== ''
-        ? clampInt(Number(skipPagesParam), 0, 200)
+        ? clampInt(Number(skipPagesParam), 0, maxSkipFromQuery)
         : envDefaults.skipPages
 
     const cursorIn = request.input('cursor')
@@ -174,7 +175,7 @@ export default class ServersController {
           paginationExhaustedInSkip = true
           break
         }
-        await sleep(250 + Math.random() * 250)
+        await sleep(500 + Math.random() * 450)
       }
 
       if (paginationExhaustedInSkip) {
@@ -197,7 +198,7 @@ export default class ServersController {
           return response.status(r.status).json(r.payload)
         }
         if (!cursor) break
-        await sleep(250 + Math.random() * 250)
+        await sleep(500 + Math.random() * 450)
       }
 
       return response.json({
