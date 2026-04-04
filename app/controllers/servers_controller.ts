@@ -88,9 +88,32 @@ export default class ServersController {
     const effectiveSkipPages = cursor ? 0 : skipPages
     const allServers: any[] = []
     const outboundAgent = robloxOutboundHttpsAgent()
+    /**
+     * Railway (y otros) suelen cortar el HTTP del cliente ~30s → 502 Bad Gateway si el handler tarda más.
+     * Con proxy residencial, cada página a Roblox es lenta: acotamos timeout por hop y total de hops.
+     */
     const requestTimeoutMs = outboundAgent
-      ? clampInt(Number(process.env.ROBLOX_PROXY_TIMEOUT_MS ?? 22_000), 10_000, 120_000)
+      ? clampInt(Number(process.env.ROBLOX_PROXY_TIMEOUT_MS ?? 6_000), 4_000, 20_000)
       : 8000
+    const maxChainPages = outboundAgent
+      ? clampInt(Number(process.env.ROBLOX_MAX_CHAIN_PAGES ?? 4), 2, 10)
+      : 1_000
+
+    let chainSkip = effectiveSkipPages
+    let chainPages = pagesToFetch
+    let chainTrimmed = false
+    if (outboundAgent && chainSkip + chainPages > maxChainPages) {
+      chainTrimmed = true
+      while (chainSkip + chainPages > maxChainPages && chainSkip > 0) {
+        chainSkip--
+      }
+      while (chainSkip + chainPages > maxChainPages && chainPages > 1) {
+        chainPages--
+      }
+    }
+
+    const stepSleepMs = () =>
+      outboundAgent ? 200 + Math.random() * 200 : 500 + Math.random() * 450
 
     // === helper: fetch con anti-ratelimit y propagando error real ===
     const fetchPage = async (pageIdx: number): Promise<AxiosResponse> => {
@@ -192,7 +215,7 @@ export default class ServersController {
 
       // Desplazar la ventana de cursores: menos solape entre deploys (misma API, distinta ventana).
       let paginationExhaustedInSkip = false
-      for (let s = 0; s < effectiveSkipPages; s++) {
+      for (let s = 0; s < chainSkip; s++) {
         const r = await runPage(-(s + 1), false)
         if (!r.ok) {
           return response.status(r.status).json(r.payload)
@@ -201,7 +224,7 @@ export default class ServersController {
           paginationExhaustedInSkip = true
           break
         }
-        await sleep(500 + Math.random() * 450)
+        await sleep(stepSleepMs())
       }
 
       if (paginationExhaustedInSkip) {
@@ -209,31 +232,40 @@ export default class ServersController {
           ok: true,
           meta: {
             sortOrder: order,
-            skipPages: effectiveSkipPages,
+            skipPages: chainSkip,
             placeId,
             note: 'pagination_exhausted_during_skip',
+            ...(outboundAgent && {
+              proxyChainLimit: maxChainPages,
+              chainTrimmed,
+            }),
           },
           nextPageCursor: null,
           servers: [],
         })
       }
 
-      for (let i = 0; i < pagesToFetch; i++) {
+      for (let i = 0; i < chainPages; i++) {
         const r = await runPage(i, true)
         if (!r.ok) {
           return response.status(r.status).json(r.payload)
         }
         if (!cursor) break
-        await sleep(500 + Math.random() * 450)
+        await sleep(stepSleepMs())
       }
 
       return response.json({
         ok: true,
         meta: {
           sortOrder: order,
-          skipPages: effectiveSkipPages,
-          pagesFetched: pagesToFetch,
+          skipPages: chainSkip,
+          pagesFetched: chainPages,
           placeId,
+          ...(outboundAgent && {
+            proxyChainLimit: maxChainPages,
+            chainTrimmed,
+            requestTimeoutMs,
+          }),
         },
         nextPageCursor: cursor,
         servers: allServers.map((s) => ({
